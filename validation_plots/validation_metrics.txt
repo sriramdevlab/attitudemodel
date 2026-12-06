@@ -1,0 +1,15 @@
+Part A validation metrics
+Quaternion and angular-rate: Simulink linearly interpolated to C timestamps.
+qx: RMS error=1.22638588e-03, RMS reference=4.94419859e-01, relative RMS=0.2480%
+qy: RMS error=1.04931315e-03, RMS reference=4.41051785e-01, relative RMS=0.2379%
+qz: RMS error=3.43665105e-04, RMS reference=1.41488857e-01, relative RMS=0.2429%
+qw: RMS error=1.74333668e-03, RMS reference=7.35527996e-01, relative RMS=0.2370%
+wx: RMS error=1.47328414e-04, RMS reference=4.43461982e-02, relative RMS=0.3322%
+wy: RMS error=2.02986630e-04, RMS reference=3.05309796e-02, relative RMS=0.6649%
+wz: RMS error=1.65430038e-04, RMS reference=3.88689492e-02, relative RMS=0.4256%
+Torque: C zero-order-held at Simulink timestamps.
+tx: RMS error=4.67734217e-05, RMS reference=1.38948886e-02, relative RMS=0.3366%
+ty: RMS error=5.30486838e-05, RMS reference=1.53060102e-02, relative RMS=0.3466%
+tz: RMS error=4.72798099e-05, RMS reference=1.37065595e-02, relative RMS=0.3449%
+Quaternion error angle final (C): 2.57956974 deg
+Angular-rate magnitude final (C): 0.01982564 deg/s

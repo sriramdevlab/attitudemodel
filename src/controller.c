@@ -1,0 +1,77 @@
+/* Quaternion-feedback LQR controller, 20 Hz  (Simulink: 'Error Quaternion' + 'LQR Controller').
+ *   q_err = q_c^-1 (x) q_meas ; x = [q_err(1:3); w_meas] ; A,B = f(J,h) ; P = icare(A,B,Q,R) ; K = R^-1 B' P ; tau = -K x */
+#include <string.h>
+#include "mc.h"
+#include <stdio.h>
+int controller_init(Controller *c, Bus *bus, const Config *cfg) {
+    memset(c, 0, sizeof *c);
+    c->bus = bus; c->cfg = *cfg; c->h_tol = 1e-12;
+    eul2quat_zyx((real_t)(cfg->euler_cmd_deg[0] * MC_DEG2RAD), (real_t)(cfg->euler_cmd_deg[1] * MC_DEG2RAD),
+                 (real_t)(cfg->euler_cmd_deg[2] * MC_DEG2RAD), c->q_cmd);
+    if (mat_inverse(cfg->J, c->Jinv, 3) != 0) return -1;
+    for (int i = 0; i < 6; ++i) c->Q[i * 6 + i] = cfg->q_diag[i];
+    for (int i = 0; i < 3; ++i) c->R[i * 3 + i] = cfg->r_diag[i];
+    return controller_refresh_gain(c) ? 0 : -1;       /* first solve at start-up, outside the control loop */
+}
+
+void controller_set_deferred(Controller *c, int on, double h_tol) { c->deferred = on; c->h_tol = h_tol; }
+
+/* Build A,B exactly as the Simulink 'calc' function does, solve, install K in the inactive buffer, flip. */
+int controller_refresh_gain(Controller *c) {
+    const double h1 = c->h_pending[0], h2 = c->h_pending[1], h3 = c->h_pending[2];
+    const double crossH[9] = {0, h3, -h2, -h3, 0, h1, h2, -h1, 0};
+    double A[36] = {0}, B[18] = {0}, JiC[9];
+    mat_mul(c->Jinv, crossH, JiC, 3, 3, 3);            /* J^-1 * crossH */
+    for (int i = 0; i < 3; ++i) {
+        A[i * 6 + 3 + i] = 0.5;                        /* upper right: 1/2 I */
+        for (int j = 0; j < 3; ++j) {
+            A[(3 + i) * 6 + 3 + j] = JiC[i * 3 + j];   /* lower right: J^-1 crossH */
+            B[(3 + i) * 3 + j] = c->Jinv[i * 3 + j];   /* lower block: J^-1 */
+        }
+    }
+    const uint8_t inactive = (uint8_t)(1u - c->active);
+    if (lqr_gain(A, B, c->Q, c->R, c->K[inactive], &c->last_iters) != 0) return 0;   /* keep old K on failure */
+    c->active = inactive;                              /* single-byte store = atomic publish of the new gain */
+    memcpy(c->h_cached, c->h_pending, sizeof c->h_cached);
+    c->have_gain = 1; c->stale = 0; c->solves++;
+    return 1;
+}
+
+void controller_step(Controller *c, uint32_t tick) {
+    (void)tick;
+    const MeasMsg m = bus_get_meas(c->bus);
+    const TruthMsg tr = bus_get_truth(c->bus);         /* 'WheelmomBF' = W*hw */
+    /* Simulink re-solves the Riccati equation on every call. A,B depend only on (J,h): cache K and re-solve only
+     * when h moves by more than h_tol (identical output while h is constant). */
+    if (!c->have_gain || fabs(tr.h_wheel_bf[0] - c->h_cached[0]) > c->h_tol || fabs(tr.h_wheel_bf[1] - c->h_cached[1]) > c->h_tol ||
+        fabs(tr.h_wheel_bf[2] - c->h_cached[2]) > c->h_tol) {
+        for (int i = 0; i < 3; ++i) c->h_pending[i] = tr.h_wheel_bf[i];
+        c->stale = 1;
+        if (!c->deferred) controller_refresh_gain(c);  /* flight build defers this to a low-priority task */
+    }
+    const double *K = c->K[c->active];
+
+    CmdMsg out;
+    quat_error(c->q_cmd, m.q, out.q_err);
+    const double x[6] = {out.q_err[0], out.q_err[1], out.q_err[2], m.w[0], m.w[1], m.w[2]};
+    for (int i = 0; i < 3; ++i) {
+        double u = 0.0;
+        for (int j = 0; j < 6; ++j) u += K[i * 6 + j] * x[j];
+        out.tau[i] = (real_t)(-u);                     /* tau = -K x */
+    }
+    bus_put_cmd(c->bus, &out);                         /* held until the next 20 Hz update */
+}
+// void controller_task(void *ctx, uint32_t tick) { controller_step((Controller *)ctx, tick); }
+void controller_task(void *ctx, uint32_t tick) {
+    static uint32_t count = 0;
+    count++;
+
+    if (count <= 20) {
+        printf("Controller call %lu at tick %lu (time %.3f s)\n",
+               (unsigned long)count,
+               (unsigned long)tick,
+               tick * 0.01);
+    }
+
+    controller_step((Controller *)ctx, tick);
+}
