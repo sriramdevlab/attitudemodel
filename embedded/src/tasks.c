@@ -13,8 +13,48 @@ static Actuator g_act;             /* only its allocation matrix (pinv) is used 
 static Config g_cfg;
 
 enum { FAULT_SENSOR_INVALID = 1, FAULT_MEAS_STALE = 2, FAULT_WHEEL_SATURATED = 4, FAULT_DEADLINE = 8 };
-static volatile uint32_t g_faults;
+static uint32_t g_faults;
+
+static void fault_set(uint32_t bits)
+{
+    MC_LOCK();
+    g_faults |= bits;
+    MC_UNLOCK();
+}
+
+static uint32_t fault_get(void)
+{
+    uint32_t faults;
+
+    MC_LOCK();
+    faults = g_faults;
+    MC_UNLOCK();
+
+    return faults;
+}
 static volatile uint32_t g_heartbeat[3];       /* sensor, control, actuator: checked before every watchdog kick */
+
+static void heartbeat_increment(uint32_t index)
+{
+    if (index >= 3u) {
+        return;
+    }
+
+    MC_LOCK();
+    ++g_heartbeat[index];
+    MC_UNLOCK();
+}
+
+static void heartbeat_snapshot(uint32_t snapshot[3])
+{
+    MC_LOCK();
+
+    for (uint32_t i = 0; i < 3u; ++i) {
+        snapshot[i] = g_heartbeat[i];
+    }
+
+    MC_UNLOCK();
+}
 static volatile uint32_t g_wcet_cycles[3];     /* worst observed execution time per task [cycles] */
 static volatile uint32_t g_gain_refresh_cycles;
 
@@ -45,7 +85,7 @@ static void sensor_rtos_task(void *arg) {
         } else {
             g_faults |= FAULT_SENSOR_INVALID;          /* do NOT publish: consumers see the stale sequence number */
         }
-        ++g_heartbeat[0];
+        heartbeat_increment(0);
         track_wcet(0, t0);
         vTaskDelayUntil(&last, pdMS_TO_TICKS(SENSOR_PERIOD_MS));   /* absolute-time delay: no drift, jitter doesn't accumulate */
     }
@@ -65,11 +105,10 @@ static void control_rtos_task(void *arg) {
         if (seq == 0u || stale >= MEAS_STALE_CONTROL_CYCLES) {
             CmdMsg safe = {{0}, {0, 0, 0, 1}};         /* safe mode: zero torque, wheels coast */
             bus_put_cmd(&g_bus, &safe);
-            g_faults |= FAULT_MEAS_STALE;
-        } else {
+fault_set(FAULT_SENSOR_INVALID);        } else {
             controller_step(&g_ctrl, 0);               /* identical code to Part A (deferred-solve mode) */
         }
-        ++g_heartbeat[1];
+        heartbeat_increment(1);
         track_wcet(1, t0);
         vTaskDelayUntil(&last, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
     }
@@ -106,7 +145,7 @@ static void actuator_rtos_task(void *arg) {
             }
             bus_put_truth(&g_bus, &t);                 /* (field name kept for signal compatibility with Part A) */
         }
-        ++g_heartbeat[2];
+        heartbeat_increment(2);
         track_wcet(2, t0);
         vTaskDelayUntil(&last, pdMS_TO_TICKS(ACTUATOR_PERIOD_MS));
     }
@@ -116,7 +155,12 @@ static void actuator_rtos_task(void *arg) {
 static void gain_refresh_rtos_task(void *arg) {
     (void)arg;
     for (;;) {
-        if (g_ctrl.stale) {
+        uint8_t gain_is_stale;
+
+MC_LOCK();
+gain_is_stale = g_ctrl.stale;
+MC_UNLOCK();
+        if (gain_is_stale) {
             const uint32_t t0 = hal_cycles();
             controller_refresh_gain(&g_ctrl);          /* freely preempted by sensor / control / actuator */
             g_gain_refresh_cycles = hal_cycles() - t0;
@@ -130,19 +174,25 @@ static void housekeeping_rtos_task(void *arg) {
     (void)arg;
     TickType_t last = 0;
     uint32_t hb_prev[3] = {0, 0, 0};
-    const uint32_t expect[3] = {HOUSEKEEPING_PERIOD_MS / SENSOR_PERIOD_MS / 2u, HOUSEKEEPING_PERIOD_MS / CONTROL_PERIOD_MS / 2u,
-                                HOUSEKEEPING_PERIOD_MS / ACTUATOR_PERIOD_MS / 2u};
+    const uint32_t expect[3] = {HOUSEKEEPING_PERIOD_MS / SENSOR_PERIOD_MS - 1u, HOUSEKEEPING_PERIOD_MS / CONTROL_PERIOD_MS - 1u,
+                                HOUSEKEEPING_PERIOD_MS / ACTUATOR_PERIOD_MS - 1u};
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(HOUSEKEEPING_PERIOD_MS));
-        int healthy = 1;                               /* every periodic task must have run since the last check */
+        int healthy = 1;  
+        uint32_t hb_current[3];
+heartbeat_snapshot(hb_current);                             /* every periodic task must have run since the last check */
         for (int i = 0; i < 3; ++i) {
-            const uint32_t hb = g_heartbeat[i];
-            if (hb - hb_prev[i] < expect[i]) { healthy = 0; g_faults |= FAULT_DEADLINE; }
+            const uint32_t hb = hb_current[i];
+            if (hb - hb_prev[i] < expect[i]) { healthy = 0;     fault_set(FAULT_DEADLINE);
+ }
             hb_prev[i] = hb;
         }
         if (healthy) hal_watchdog_kick();              /* otherwise the IWDG resets the MCU after WATCHDOG_TIMEOUT_MS */
-        if (g_faults) hal_log_fault(g_faults);
-    }
+uint32_t faults = fault_get();
+
+if (faults) {
+    hal_log_fault(faults);
+}    }
 }
 
 int app_create_tasks(void) {
